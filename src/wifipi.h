@@ -52,6 +52,9 @@ struct WiFiBase
     UBYTE *             w_NetworkConfigVar;
     ULONG               w_NetworkConfigLength;
     struct NetworkConfig    w_NetworkConfig;
+    UBYTE               w_IsPi5;
+    UBYTE               w_DiagStep;
+    ULONG               w_DiagVal;
 };
 
 struct WiFiNetwork {
@@ -139,6 +142,23 @@ struct Key
     ULONG k_RXCount;
 };
 
+#include <devices/netdev.h>
+
+#define WIFI_ND_TX_MAX_SEGS     8U
+#define WIFI_ND_TX_RING_N       256U
+#define WIFI_ND_TX_RING_MASK    (WIFI_ND_TX_RING_N - 1U)
+#define WIFI_ND_RX_BUF_SIZE     2048U
+#define WIFI_ND_RX_POOL_MIN     256U
+#define WIFI_ND_RX_POOL_MAX     1024U
+#define WIFI_ND_RX_POOL_DEFAULT 512U
+
+struct WiFiNdTxEntry {
+    APTR            cookie;
+    UWORD           num_segs;
+    UWORD           total_len;
+    struct NetDevSg segs[WIFI_ND_TX_MAX_SEGS];
+};
+
 struct WiFiUnit
 {
     struct Unit             wu_Unit;
@@ -162,6 +182,51 @@ struct WiFiUnit
     UBYTE *                 wu_AssocIE;
     UWORD                   wu_AssocIELength;
     UBYTE *                 wu_WPAInfo;
+
+    /* netdev v1 ABI state (dual-personality with SANA-II) */
+    BOOL                        wu_Sana2Active;
+    APTR                        wu_NdStackCtx;
+    const struct NetDevStackOps *wu_NdStackOps;
+    struct MsgPort *            wu_NdOwnerPort;
+    volatile BOOL               wu_NdStarted;
+    volatile BOOL               wu_NdLinkPending;
+    volatile BOOL               wu_NdFlushTx;
+    struct NetDevLinkState      wu_NdLink;
+
+    /* netdev RX buffer pool (SPSC recycle from stack -> PacketReceiver) */
+    APTR                        wu_NdRxSlabRaw;
+    ULONG                       wu_NdRxSlabAlloc;
+    UBYTE *                     wu_NdRxSlab;
+    ULONG                       wu_NdRxPoolTotal;
+    ULONG                       wu_NdRxFreeCnt;
+    ULONG                       wu_NdRxHeld;
+    ULONG                       wu_NdRxBatch;
+    APTR *                      wu_NdRxFree;
+    APTR *                      wu_NdRecycle;
+    ULONG                       wu_NdRecycleMask;
+    volatile ULONG              wu_NdRecycleProd;
+    volatile ULONG              wu_NdRecycleCons;
+    struct NetDevRxDesc *       wu_NdRxBatchDescs;
+    ULONG                       wu_NdRxBatchCnt;
+
+    /* netdev TX SPSC ring (stack -> PacketReceiver Glom TX) */
+    struct WiFiNdTxEntry *      wu_NdTxRing;
+    volatile ULONG              wu_NdTxProd;
+    volatile ULONG              wu_NdTxCons;
+    volatile ULONG              wu_NdTxInSubmit;
+
+    /* netdev RX filter & 64-bit monotonic stats */
+    UWORD                       wu_NdFilterFlags;
+    UWORD                       wu_NdMcastCount;
+    UBYTE                       wu_NdMcastList[64][6];
+    unsigned long long          wu_NdRxPackets;
+    unsigned long long          wu_NdRxBytes;
+    unsigned long long          wu_NdRxErrors;
+    unsigned long long          wu_NdRxDropped;
+    unsigned long long          wu_NdTxPackets;
+    unsigned long long          wu_NdTxBytes;
+    unsigned long long          wu_NdTxErrors;
+    unsigned long long          wu_NdTxDropped;
 };
 
 struct MulticastRange {
@@ -300,5 +365,10 @@ void ParseConfig(struct WiFiBase *WiFiBase);
 void ReportEvents(struct WiFiUnit *unit, ULONG eventSet);
 void CountTypeStats(struct WiFiUnit *unit, UWORD packetType, ULONG length, int sent);
 void UntrackAllTypes(struct WiFiUnit *unit, struct Opener *opener);
+
+extern const struct NetDevDrvOps wifi_netdev_ops;
+void wifi_nd_drain_recycle(struct WiFiUnit *unit);
+void wifi_nd_teardown(struct WiFiUnit *unit);
+void wifi_nd_link_update(struct WiFiUnit *unit, BOOL up, BOOL force);
 
 #endif

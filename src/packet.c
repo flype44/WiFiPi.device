@@ -334,12 +334,12 @@ int SetWPAVersion(struct SDIO *sdio, struct WiFiNetwork *network, ULONG wpa_vers
 
 
 #define PACKET_RECV_STACKSIZE   (65536 / sizeof(ULONG))
-#define PACKET_RECV_PRIORITY    5
+#define PACKET_RECV_PRIORITY    0
 
-#define PACKET_WAIT_DELAY_MIN   1000
-#define PACKET_WAIT_DELAY_MAX   100000
+#define PACKET_WAIT_DELAY_MIN   200
+#define PACKET_WAIT_DELAY_MAX   10000
 
-#define PACKET_INITIAL_FETCH_SIZE   16
+#define PACKET_INITIAL_FETCH_SIZE   128
 
 void PacketDump(struct SDIO *sdio, APTR data, char *src);
 
@@ -675,17 +675,19 @@ void ProcessEvent(struct SDIO *sdio, struct PacketEvent *pe)
             break;
 
         case BRCMF_E_LINK:
-            if (pe->e_Reason)
-            {
-                D(bug("[WiFi] E_LINK down\n"));
-                unit->wu_Flags &= ~IFF_CONNECTED;
-                ReportEvents(unit, S2EVENT_DISCONNECT);
-            }
-            else
+            if (pe->e_Flags & 1)
             {
                 D(bug("[WiFi] E_LINK up\n"));
                 unit->wu_Flags |= IFF_CONNECTED;
                 ReportEvents(unit, S2EVENT_CONNECT);
+                wifi_nd_link_update(unit, TRUE, FALSE);
+            }
+            else
+            {
+                D(bug("[WiFi] E_LINK down\n"));
+                unit->wu_Flags &= ~IFF_CONNECTED;
+                ReportEvents(unit, S2EVENT_DISCONNECT);
+                wifi_nd_link_update(unit, FALSE, FALSE);
             }
             break;
 
@@ -812,6 +814,296 @@ ULONG ProcessPacket(struct SDIO *sdio, struct Packet *pkt)
 
 int SendGlomDataPacket(struct SDIO *sdio, struct IOSana2Req **ioList, UBYTE count);
 
+/* ============================================================================
+ * netdev v1 ABI datapath for WiFiPi.device (lwip-amiga direct-call path)
+ * ============================================================================ */
+
+void wifi_nd_drain_recycle(struct WiFiUnit *unit)
+{
+    ULONG cons = unit->wu_NdRecycleCons;
+    ULONG prod = unit->wu_NdRecycleProd;
+    while (cons != prod)
+    {
+        APTR buf = unit->wu_NdRecycle[cons & unit->wu_NdRecycleMask];
+        cons++;
+        if (unit->wu_NdRxFreeCnt < unit->wu_NdRxPoolTotal)
+            unit->wu_NdRxFree[unit->wu_NdRxFreeCnt++] = buf;
+        if (unit->wu_NdRxHeld > 0)
+            unit->wu_NdRxHeld--;
+    }
+    asm volatile("" ::: "memory");
+    unit->wu_NdRecycleCons = cons;
+}
+
+void wifi_nd_teardown(struct WiFiUnit *unit)
+{
+    struct ExecBase *SysBase = unit->wu_Base->w_SysBase;
+    if (unit->wu_NdRxSlabRaw) { FreeMem(unit->wu_NdRxSlabRaw, unit->wu_NdRxSlabAlloc); unit->wu_NdRxSlabRaw = NULL; unit->wu_NdRxSlab = NULL; }
+    if (unit->wu_NdRxFree) { FreeMem(unit->wu_NdRxFree, unit->wu_NdRxPoolTotal * sizeof(APTR)); unit->wu_NdRxFree = NULL; }
+    if (unit->wu_NdRecycle) { FreeMem(unit->wu_NdRecycle, (unit->wu_NdRecycleMask + 1UL) * sizeof(APTR)); unit->wu_NdRecycle = NULL; }
+    if (unit->wu_NdRxBatchDescs) { FreeMem(unit->wu_NdRxBatchDescs, unit->wu_NdRxBatch * sizeof(struct NetDevRxDesc)); unit->wu_NdRxBatchDescs = NULL; }
+    if (unit->wu_NdTxRing) { FreeMem(unit->wu_NdTxRing, WIFI_ND_TX_RING_N * sizeof(struct WiFiNdTxEntry)); unit->wu_NdTxRing = NULL; }
+    unit->wu_NdRxFreeCnt = 0;
+    unit->wu_NdRxPoolTotal = 0;
+    unit->wu_NdRxHeld = 0;
+    unit->wu_NdRxBatchCnt = 0;
+    unit->wu_NdRecycleProd = unit->wu_NdRecycleCons = 0;
+    unit->wu_NdTxProd = unit->wu_NdTxCons = 0;
+}
+
+void wifi_nd_link_update(struct WiFiUnit *unit, BOOL up, BOOL force)
+{
+    struct NetDevLinkState fresh;
+    fresh.ndls_Flags = 0;
+    fresh.ndls_SpeedMbps = 0;
+    if (up)
+    {
+        fresh.ndls_Flags = NDLF_UP | NDLF_FULL_DUPLEX;
+        fresh.ndls_SpeedMbps = 150;
+    }
+    if (!force &&
+        fresh.ndls_Flags == unit->wu_NdLink.ndls_Flags &&
+        fresh.ndls_SpeedMbps == unit->wu_NdLink.ndls_SpeedMbps)
+        return;
+    unit->wu_NdLink = fresh;
+    if (unit->wu_NdStackOps != NULL && unit->wu_NdStarted)
+        unit->wu_NdStackOps->nso_LinkChange(unit->wu_NdStackCtx, &unit->wu_NdLink);
+}
+
+static void wifi_nd_flush_rx_batch(struct WiFiUnit *unit)
+{
+    ULONG n = unit->wu_NdRxBatchCnt;
+    if (n == 0) return;
+    unit->wu_NdRxBatchCnt = 0;
+
+    if (unit->wu_NdStackOps && unit->wu_NdStarted)
+    {
+        ULONG consumed = unit->wu_NdStackOps->nso_RxInput(unit->wu_NdStackCtx, unit->wu_NdRxBatchDescs, n);
+        unit->wu_NdRxHeld += consumed;
+        for (ULONG i = consumed; i < n; i++)
+        {
+            APTR rej = unit->wu_NdRxBatchDescs[i].nrd_Cookie;
+            if (unit->wu_NdRxFreeCnt < unit->wu_NdRxPoolTotal)
+                unit->wu_NdRxFree[unit->wu_NdRxFreeCnt++] = rej;
+            unit->wu_NdRxDropped++;
+        }
+    }
+    else
+    {
+        for (ULONG i = 0; i < n; i++)
+        {
+            APTR rej = unit->wu_NdRxBatchDescs[i].nrd_Cookie;
+            if (unit->wu_NdRxFreeCnt < unit->wu_NdRxPoolTotal)
+                unit->wu_NdRxFree[unit->wu_NdRxFreeCnt++] = rej;
+        }
+    }
+}
+
+static ULONG SendGlomNetDevPacket(struct SDIO *sdio, struct WiFiUnit *unit, UBYTE maxCount)
+{
+    ULONG cons = unit->wu_NdTxCons;
+    ULONG prod = unit->wu_NdTxProd;
+    ULONG avail = prod - cons;
+    if (avail == 0 || maxCount == 0) return 0;
+
+    ULONG count = avail;
+    if (count > maxCount) count = maxCount;
+    /* CYW43455 drops subframes 1..N-1 when multiple frames are packed with
+     * per-subframe PacketHeaderHW; send 1 frame per SDIO TX transfer instead. */
+    if (count > 1UL) count = 1UL;
+
+    struct PacketHeaderHW *pktBase = sdio->s_TXBuffer;
+    UBYTE *byteBuffer = sdio->s_TXBuffer;
+    ULONG totalLength = 0;
+    APTR cookies[32];
+
+    for (ULONG i = 0; i < count; i++)
+    {
+        struct WiFiNdTxEntry *ent = &unit->wu_NdTxRing[(cons + i) & WIFI_ND_TX_RING_MASK];
+        struct PacketHeaderHW *hw = (APTR)(byteBuffer + totalLength);
+        struct PacketHeaderSW *hdr;
+        UWORD packetLength;
+
+        if (sdio->s_GlomEnabled)
+        {
+            struct GlomHeader *gh = (APTR)((UBYTE *)hw + sizeof(struct PacketHeaderHW));
+            hdr = (APTR)((UBYTE *)gh + sizeof(struct GlomHeader));
+            packetLength = (UWORD)(ent->total_len + sizeof(struct Packet) + sizeof(struct GlomHeader) + 4);
+
+            hw->ph_Length = LE16(packetLength);
+            hw->ph_ChkSum = ~hw->ph_Length;
+
+            gh->gh_Length = LE16(packetLength - 4);
+            gh->gh_ReservedB = 0;
+            gh->gh_ReservedW = 0;
+            gh->gh_LastItem = (i == count - 1) ? 1 : 0;
+            gh->gh_TailPad = LE16((-packetLength) & 3);
+
+            hdr->c_DataOffset = sizeof(struct Packet) + sizeof(struct GlomHeader);
+        }
+        else
+        {
+            hdr = (APTR)((UBYTE *)hw + sizeof(struct PacketHeaderHW));
+            packetLength = (UWORD)(ent->total_len + sizeof(struct Packet) + 4);
+
+            hw->ph_Length = LE16(packetLength);
+            hw->ph_ChkSum = ~hw->ph_Length;
+
+            hdr->c_DataOffset = sizeof(struct Packet);
+        }
+
+        hdr->c_ChannelFlag = SDPCM_DATA_CHANNEL;
+        hdr->c_FlowControl = 0;
+        hdr->c_Seq = sdio->s_TXSeq++;
+        hdr->c_NextLength = 0;
+        hdr->c_MaxSeq = 0;
+        hdr->c_Reserved[0] = 0;
+        hdr->c_Reserved[1] = 0;
+
+        UBYTE *ptr = (UBYTE *)hdr + sizeof(struct PacketHeaderSW);
+        /* BDC Header */
+        *ptr++ = 0x20;
+        *ptr++ = 0;
+        *ptr++ = 0;
+        *ptr++ = 0;
+
+        /* Copy scatter-gather segments (complete Ethernet frame) into SDIO TX buffer */
+        for (UWORD s = 0; s < ent->num_segs; s++)
+        {
+            _memcpy(ptr, ent->segs[s].nsg_Data, ent->segs[s].nsg_Len);
+            ptr += ent->segs[s].nsg_Len;
+        }
+
+        cookies[i] = ent->cookie;
+        unit->wu_NdTxPackets++;
+        unit->wu_NdTxBytes += ent->total_len;
+        unit->wu_Stats.PacketsSent++;
+        totalLength += sdio->s_GlomEnabled ? ((packetLength + 3) & ~3) : packetLength;
+    }
+
+    if (sdio->s_GlomEnabled)
+    {
+        pktBase->ph_Length = LE16(totalLength);
+        pktBase->ph_ChkSum = ~pktBase->ph_Length;
+    }
+
+    sdio->SendPKT((UBYTE *)pktBase, totalLength, sdio);
+
+    asm volatile("" ::: "memory");
+    unit->wu_NdTxCons = cons + count;
+
+    if (unit->wu_NdStackOps)
+        unit->wu_NdStackOps->nso_TxDone(unit->wu_NdStackCtx, cookies, count);
+
+    return count;
+}
+
+static LONG wifi_ndo_txsubmit(APTR drvctx, const struct NetDevTxDesc *descs, ULONG count)
+{
+    struct WiFiUnit *unit = (struct WiFiUnit *)drvctx;
+    unit->wu_NdTxInSubmit++;
+    asm volatile("" ::: "memory");
+
+    if (!unit->wu_NdStarted || count == 0)
+    {
+        asm volatile("" ::: "memory");
+        unit->wu_NdTxInSubmit--;
+        return 0;
+    }
+
+    LONG accepted = 0;
+    ULONG prod = unit->wu_NdTxProd;
+    for (ULONG i = 0; i < count; i++)
+    {
+        if ((prod - unit->wu_NdTxCons) >= WIFI_ND_TX_RING_N)
+            break;
+
+        const struct NetDevTxDesc *td = &descs[i];
+        if (td->ntd_NumSegs == 0 || td->ntd_NumSegs > WIFI_ND_TX_MAX_SEGS)
+        {
+            unit->wu_NdTxDropped++;
+            break;
+        }
+
+        ULONG total = 0;
+        struct WiFiNdTxEntry *ent = &unit->wu_NdTxRing[prod & WIFI_ND_TX_RING_MASK];
+        for (UWORD s = 0; s < td->ntd_NumSegs; s++)
+        {
+            ent->segs[s] = td->ntd_Segs[s];
+            total += td->ntd_Segs[s].nsg_Len;
+        }
+        if (total > 1518UL)
+        {
+            unit->wu_NdTxDropped++;
+            break;
+        }
+        ent->cookie = td->ntd_Cookie;
+        ent->num_segs = td->ntd_NumSegs;
+        ent->total_len = (UWORD)total;
+        prod++;
+        accepted++;
+    }
+
+    asm volatile("" ::: "memory");
+    unit->wu_NdTxProd = prod;
+    unit->wu_NdTxInSubmit--;
+    return accepted;
+}
+
+static VOID wifi_ndo_txkick(APTR drvctx)
+{
+    struct WiFiUnit *unit = (struct WiFiUnit *)drvctx;
+    struct SDIO *sdio = unit->wu_Base->w_SDIO;
+    struct ExecBase *SysBase = unit->wu_Base->w_SysBase;
+    if (sdio && sdio->s_ReceiverTask && sdio->s_SenderPort)
+        Signal(sdio->s_ReceiverTask, 1UL << sdio->s_SenderPort->mp_SigBit);
+}
+
+static VOID wifi_ndo_rxrelease(APTR drvctx, APTR cookie)
+{
+    struct WiFiUnit *unit = (struct WiFiUnit *)drvctx;
+    ULONG prod = unit->wu_NdRecycleProd;
+    unit->wu_NdRecycle[prod & unit->wu_NdRecycleMask] = cookie;
+    asm volatile("" ::: "memory");
+    unit->wu_NdRecycleProd = prod + 1;
+}
+
+static APTR wifi_ndo_dmaalloc(APTR drvctx, ULONG size, ULONG align)
+{
+    struct WiFiUnit *unit = (struct WiFiUnit *)drvctx;
+    struct ExecBase *SysBase = unit->wu_Base->w_SysBase;
+    if (size == 0) return NULL;
+    if (align < 16UL) align = 16UL;
+    ULONG a = 16UL;
+    while (a < align && a < 4096UL) a <<= 1;
+    ULONG alloc_sz = size + a + 8UL;
+    APTR raw = AllocMem(alloc_sz, MEMF_FAST | MEMF_PUBLIC);
+    if (!raw) return NULL;
+    ULONG aligned = (((ULONG)raw + 8UL) + (a - 1UL)) & ~(a - 1UL);
+    ((ULONG *)aligned)[-2] = alloc_sz;
+    ((APTR *)aligned)[-1]  = raw;
+    return (APTR)aligned;
+}
+
+static VOID wifi_ndo_dmafree(APTR drvctx, APTR ptr, ULONG size)
+{
+    struct WiFiUnit *unit = (struct WiFiUnit *)drvctx;
+    struct ExecBase *SysBase = unit->wu_Base->w_SysBase;
+    (void)size;
+    if (!ptr) return;
+    ULONG alloc_sz = ((ULONG *)ptr)[-2];
+    APTR raw       = ((APTR *)ptr)[-1];
+    FreeMem(raw, alloc_sz);
+}
+
+const struct NetDevDrvOps wifi_netdev_ops = {
+    wifi_ndo_txsubmit,
+    wifi_ndo_txkick,
+    wifi_ndo_rxrelease,
+    wifi_ndo_dmaalloc,
+    wifi_ndo_dmafree
+};
+
 void PacketReceiver(struct SDIO *sdio, struct Task *caller)
 {
     struct ExecBase *SysBase = sdio->s_SysBase;
@@ -825,9 +1117,7 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
 
     _NewList(&ctrlWaitList);
 
-    /* Sender port is signal-free */
-    FreeSignal(sender->mp_SigBit);
-    sender->mp_Flags = PA_IGNORE;
+    /* Keep sender MsgPort signaled so outgoing TX wakes PacketReceiver immediately */
 
     D(bug("[WiFi.RECV] Packet receiver task\n"));
     D(bug("[WiFi.RECV] SDIO=%08lx, Caller task=%08lx\n", (ULONG)sdio, (ULONG)caller));
@@ -881,15 +1171,18 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
 
     for (int i=0; i < PACKET_INITIAL_FETCH_SIZE; i++) buffer[i] = 0;
 
+    ULONG txCreditStall = 0;
+
     // Loop forever
     while(1)
     {
         UBYTE gotTransfer = 0;
         UBYTE sendTransfer = 0;
 
-        ULONG sigSet = Wait(SIGBREAKF_CTRL_C | 
+        ULONG sigSet = Wait(SIGBREAKF_CTRL_C |
                             (1 << port->mp_SigBit) |
-                            (1 << ctrl->mp_SigBit));
+                            (1 << ctrl->mp_SigBit) |
+                            (1 << sender->mp_SigBit));
        
         // Signal from control message port?
         if (sigSet & (1 << ctrl->mp_SigBit))
@@ -907,72 +1200,91 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
             }
         }
 
+        /* netdev v1 pending link notification & STOP TX flush (must run in PacketReceiver context) */
+        {
+            struct WiFiUnit *ndUnit = WiFiBase->w_Unit;
+            if (ndUnit && ndUnit->wu_NdStackOps)
+            {
+                if (ndUnit->wu_NdLinkPending)
+                {
+                    ndUnit->wu_NdLinkPending = FALSE;
+                    wifi_nd_link_update(ndUnit, (ndUnit->wu_Flags & IFF_CONNECTED) != 0, TRUE);
+                }
+                if (ndUnit->wu_NdFlushTx)
+                {
+                    APTR cookies[32];
+                    while (ndUnit->wu_NdTxCons != ndUnit->wu_NdTxProd)
+                    {
+                        ULONG cnt = 0;
+                        while (cnt < 32UL && ndUnit->wu_NdTxCons != ndUnit->wu_NdTxProd)
+                        {
+                            cookies[cnt++] = ndUnit->wu_NdTxRing[ndUnit->wu_NdTxCons & WIFI_ND_TX_RING_MASK].cookie;
+                            ndUnit->wu_NdTxCons++;
+                            ndUnit->wu_NdTxDropped++;
+                        }
+                        if (cnt > 0 && ndUnit->wu_NdStackOps)
+                            ndUnit->wu_NdStackOps->nso_TxDone(ndUnit->wu_NdStackCtx, cookies, cnt);
+                    }
+                    ndUnit->wu_NdFlushTx = FALSE;
+                }
+            }
+        }
+
         // Always check if there are data packets for sending
         if (TRUE)
         {
-            struct IOSana2Req *ioList[32];
+            struct WiFiUnit *ndUnit = WiFiBase->w_Unit;
+            struct IOSana2Req *ioList[1];
             struct IOSana2Req *msg;
-            ULONG ioCount = 0;
             UBYTE maxCount;
 
             maxCount = sdio->s_MaxTXSeq - sdio->s_TXSeq;
-            
+
             /* Make sure we have place in TX */
             if (maxCount)
             {
-                // Drain outgoing packet requests
-                while ((msg = (struct IOSana2Req *)GetMsg(sender)) != NULL)
+                txCreditStall = 0;
+
+                /* netdev v1 Glom TX path */
+                if (ndUnit && ndUnit->wu_NdStarted && ndUnit->wu_NdTxCons != ndUnit->wu_NdTxProd)
+                {
+                    while (maxCount && ndUnit->wu_NdTxCons != ndUnit->wu_NdTxProd)
+                    {
+                        ULONG sent = SendGlomNetDevPacket(sdio, ndUnit, maxCount);
+                        if (sent == 0) break;
+                        sendTransfer = TRUE;
+                        maxCount = sdio->s_MaxTXSeq - sdio->s_TXSeq;
+                    }
+                }
+
+                // Drain outgoing SANA-II packet requests (1 per SDIO TX to avoid broken TX glom)
+                while (maxCount && (msg = (struct IOSana2Req *)GetMsg(sender)) != NULL)
                 {
                     sendTransfer = TRUE;
-
-                    // Put the packet into an array. It will be used later to construct Glom frame
-                    ioList[ioCount++] = msg;
-
+                    ioList[0] = msg;
+                    SendGlomDataPacket(sdio, ioList, 1);
                     if (--maxCount == 0)
-                    {
-                        //D(bug("[WiFi] No more place in TX\n"));
                         break;
-                    }
-
-                    // Glom full? Push out large frame
-                    // But not yet, for now just send them all out, one after another
-                    if (ioCount == 32)
-                    {
-                        //D(bug("[WiFi] Glom frame would do, there are %ld entries in queue\n", ioCount));
-                        /*
-                        for (ULONG i=0; i < ioCount; i++)
-                        {
-                            SendDataPacket(sdio, ioList[i]);
-                            ReplyMsg((struct Message *)ioList[i]);
-                        }
-                        */
-                        SendGlomDataPacket(sdio, ioList, ioCount);
-                        ioCount = 0;
-                    }
                 }
-
-                // Any write requests left? Push them out now
-                // One item only? Send it as one packet.
-                #if 0
-                 if (ioCount == 1)
+            }
+            else if (sender->mp_MsgList.lh_Head->ln_Succ != NULL ||
+                     (ndUnit && ndUnit->wu_NdStarted && ndUnit->wu_NdTxCons != ndUnit->wu_NdTxProd))
+            {
+                /*
+                 * TX queue has pending frames while firmware credit window is full
+                 * (s_MaxTXSeq == s_TXSeq). Keep polling at PACKET_WAIT_DELAY_MIN for
+                 * RX credit updates. NEVER forge s_MaxTXSeq beyond the firmware's
+                 * advertised window (doing so violates SDPCM flow control and traps
+                 * CYW43455 firmware during normal 15-50ms WiFi/Mesh backhaul pauses).
+                 */
+                sendTransfer = TRUE;
+                if (++txCreditStall >= 5000)
                 {
-                    SendDataPacket(sdio, ioList[0]);
-                    ReplyMsg((struct Message *)ioList[0]);
-                }
-                else 
-                #endif
-                if (ioCount)
-                {
-                    //D(bug("[WiFi] Glom frame would do, there are %ld entries in queue\n", ioCount));
-                    // More items? Construct glom frame
-                    SendGlomDataPacket(sdio, ioList, ioCount);
-                    /*
-                    for (ULONG i=0; i < ioCount; i++)
-                    {
-                        SendDataPacket(sdio, ioList[i]);
-                        ReplyMsg((struct Message *)ioList[i]);
-                    }
-                    */
+                    UBYTE clk = sdio->ReadByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, sdio);
+                    sdio->WriteByte(SD_FUNC_BAK, SBSDIO_FUNC1_CHIPCLKCSR, clk | 0x10, sdio);
+                    sdio->WriteByte(SD_FUNC_BAK, 0x1001F, 0x01, sdio);
+                    txCreditStall = 0;
+                    D(bug("[WiFi] TX credit wait keep-awake (seq=%ld)\n", (ULONG)sdio->s_TXSeq));
                 }
             }
         }
@@ -987,73 +1299,51 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
             }
         }
 
-        // Signal from timer.device or from control message port?
-        // Both are great occasions to test if some data is pending
-        if (sigSet & ((1 << port->mp_SigBit) | (1 << ctrl->mp_SigBit)))
+        // Poll & burst-drain RX on timer, control port, or when TX credits run low (< 8).
+        // Skip redundant AbortIO/RecvPKT/SendIO on pure TX wakeups while credits are plentiful!
+        UBYTE txAvail = (UBYTE)(sdio->s_MaxTXSeq - sdio->s_TXSeq);
+        if ((sigSet & ((1 << port->mp_SigBit) | (1 << ctrl->mp_SigBit))) ||
+            ((sigSet & (1 << sender->mp_SigBit)) && (txAvail < 8 || waitDelay > PACKET_WAIT_DELAY_MIN)))
         {
-            if (sigSet & (1 << ctrl->mp_SigBit))
+            if (!CheckIO(&tr->tr_node))
             {
                 AbortIO(&tr->tr_node);
-                WaitIO(&tr->tr_node);
             }
+            WaitIO(&tr->tr_node);
+            SetSignal(0, 1UL << port->mp_SigBit);
 
-            sdio->RecvPKT(buffer, PACKET_INITIAL_FETCH_SIZE, sdio);
-
-            /* Update gotTransfer flag if it wasn't set already */
-            gotTransfer = LE16(pkt->p_Length) != 0;
-
-            if (sigSet & (1 << port->mp_SigBit))
+            /* Drain up to 16 RX frames in a burst before sleeping again */
+            for (int rxBurst = 0; rxBurst < 16; rxBurst++)
             {
-                // Check if IO really completed. If yes, remove it from the queue
-                if (CheckIO(&tr->tr_node))
-                {
-                    WaitIO(&tr->tr_node);
-                }
-            
-                if (gotTransfer || sendTransfer)
-                {
-                    waitDelay = PACKET_WAIT_DELAY_MIN;
-                }
-                else
-                {
-                    if (waitDelayTimeout)
-                    {
-                        waitDelayTimeout--;
-                    } 
-                    else if (waitDelay < PACKET_WAIT_DELAY_MAX)
-                    {
-                        waitDelay <<= 2;
-                        if (waitDelay > PACKET_WAIT_DELAY_MAX) waitDelay = PACKET_WAIT_DELAY_MAX;
-                        waitDelayTimeout = PACKET_WAIT_DELAY_MAX / waitDelay;
-                    }
-                }
+                sdio->RecvPKT(buffer, PACKET_INITIAL_FETCH_SIZE, sdio);
 
-                // Fire new IORequest
-                tr->tr_node.io_Command = TR_ADDREQUEST;
-                tr->tr_time.tv_sec = waitDelay / 1000000;
-                tr->tr_time.tv_micro = waitDelay % 1000000;
-                SendIO(&tr->tr_node);
-            }
-
-            if (gotTransfer)
-            {
                 UWORD pktLen = LE16(pkt->p_Length);
+                if (pktLen == 0)
+                    break;
+
+                gotTransfer = 1;
                 UWORD pktChk = LE16(pkt->c_ChkSum);
-                
+
                 if ((pktChk | pktLen) == 0xffff)
                 {
-                    // Until now we have fetched PACKET_INITIAL_FETCH_SIZE bytes only. If packet length is larger, fetch 
-                    // the rest now
                     if (pktLen > PACKET_INITIAL_FETCH_SIZE)
                     {
                         sdio->RecvPKT(&buffer[PACKET_INITIAL_FETCH_SIZE], pktLen - PACKET_INITIAL_FETCH_SIZE, sdio);
                     }
 
+                    /*
+                     * Broadcom SDPCM: c_MaxSeq (TX credit window) is ALWAYS carried
+                     * in the outer SDIO frame header (including GLOM descriptors 0x83
+                     * and GLOM superframes 0x03), NOT in inner GLOM subframes.
+                     */
+                    UBYTE outerMaxSeq = pkt->c_MaxSeq;
+                    sdio->s_MaxTXSeq = outerMaxSeq;
+
                     if ((pkt->c_ChannelFlag & 15) == SDPCM_GLOM_CHANNEL)
                     {
                         if (pkt->c_ChannelFlag & 0x80)
                         {
-                            // Announcment of large frame
+                            // Announcment of large frame (c_MaxSeq already updated above)
                         }
                         else
                         {
@@ -1064,6 +1354,7 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                                 struct Packet *epkt = (APTR)&buffer[pos];
 
                                 ULONG processed = ProcessPacket(sdio, epkt);
+                                sdio->s_MaxTXSeq = outerMaxSeq;
 
                                 if (processed == 0)
                                 {
@@ -1087,23 +1378,43 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
                     {
                         ProcessPacket(sdio, pkt);
                     }
-
-                    // Mark that we have the transfer, we will wait for next one a bit shorter
-                    gotTransfer = 1;
                 }
                 else
                 {
-                    D(bug("[WiFi.RECV] Garbage received. Data:\n"));
-                    for (int i=0; i < 256; i++)
-                    {
-                        if (i % 16 == 0)
-                            bug("[WiFi]  ");
-                        bug(" %02lx", buffer[i]);
-                        if (i % 16 == 15)
-                            bug("\n");
-                    }
+                    D(bug("[WiFi.RECV] Garbage received (len=%04lx chk=%04lx)\n", (ULONG)pktLen, (ULONG)pktChk));
+                    break;
                 }
             }
+
+            if (WiFiBase->w_Unit && WiFiBase->w_Unit->wu_NdRxBatchCnt > 0)
+            {
+                wifi_nd_flush_rx_batch(WiFiBase->w_Unit);
+            }
+
+            if (gotTransfer || sendTransfer || (sigSet & ((1 << ctrl->mp_SigBit) | (1 << sender->mp_SigBit))))
+            {
+                waitDelay = PACKET_WAIT_DELAY_MIN;
+                waitDelayTimeout = PACKET_WAIT_DELAY_MAX / waitDelay;
+            }
+            else
+            {
+                if (waitDelayTimeout)
+                {
+                    waitDelayTimeout--;
+                }
+                else if (waitDelay < PACKET_WAIT_DELAY_MAX)
+                {
+                    waitDelay <<= 2;
+                    if (waitDelay > PACKET_WAIT_DELAY_MAX) waitDelay = PACKET_WAIT_DELAY_MAX;
+                    waitDelayTimeout = PACKET_WAIT_DELAY_MAX / waitDelay;
+                }
+            }
+
+            // Fire new IORequest
+            tr->tr_node.io_Command = TR_ADDREQUEST;
+            tr->tr_time.tv_sec = waitDelay / 1000000;
+            tr->tr_time.tv_micro = waitDelay % 1000000;
+            SendIO(&tr->tr_node);
         }
 
         // Shutdown signal?
@@ -1122,6 +1433,7 @@ void PacketReceiver(struct SDIO *sdio, struct Task *caller)
     DeleteIORequest(&tr->tr_node);
     DeleteMsgPort(port);
     DeleteMsgPort(ctrl);
+    DeleteMsgPort(sender);
     sdio->s_ReceiverTask = NULL;
 }
 
@@ -1241,6 +1553,46 @@ void ProcessDataPacket(struct SDIO *sdio, UBYTE *packet, ULONG packetLength)
     }
 #endif
 
+    if (unit->wu_NdStarted && packetType != 0x888e)
+    {
+        wifi_nd_drain_recycle(unit);
+        unit->wu_Stats.PacketsReceived++;
+
+        if (packetLength > WIFI_ND_RX_BUF_SIZE)
+        {
+            unit->wu_NdRxErrors++;
+            return;
+        }
+        if (unit->wu_NdRxFreeCnt == 0)
+        {
+            unit->wu_NdRxDropped++;
+            return;
+        }
+
+        APTR buf = unit->wu_NdRxFree[--unit->wu_NdRxFreeCnt];
+        _memcpy(buf, packet, packetLength);
+
+        struct NetDevRxDesc *rd = &unit->wu_NdRxBatchDescs[unit->wu_NdRxBatchCnt++];
+        rd->nrd_Data = buf;
+        rd->nrd_Len = packetLength;
+        UWORD rflags = 0;
+        if (destAddr == 0xffffffffffffULL) rflags |= NDRF_BCAST;
+        else if (destAddr & 0x010000000000ULL) rflags |= NDRF_MCAST;
+        rd->nrd_Flags = rflags;
+        rd->nrd_CsumRaw = 0;
+        rd->nrd_VlanTci = 0;
+        rd->nrd_Cookie = buf;
+
+        unit->wu_NdRxPackets++;
+        unit->wu_NdRxBytes += packetLength;
+
+        if (unit->wu_NdRxBatchCnt >= unit->wu_NdRxBatch)
+        {
+            wifi_nd_flush_rx_batch(unit);
+        }
+        return;
+    }
+
     if (destAddr != 0xffffffffffffULL && (destAddr & 0x010000000000ULL))
     {
         struct MulticastRange *range;
@@ -1356,10 +1708,9 @@ int SendGlomDataPacket(struct SDIO *sdio, struct IOSana2Req **ioList, UBYTE coun
         struct IOSana2Req *io = ioList[i];
         struct Opener *opener = io->ios2_BufferManagement;
         struct PacketHeaderHW *hw = (APTR)(byteBuffer + totalLength);
-        struct GlomHeader *gh = (APTR)((UBYTE*)hw + sizeof(struct PacketHeaderHW));
-        struct PacketHeaderSW *hdr = (APTR)((UBYTE*)gh + sizeof(struct GlomHeader));
-        
-        UWORD packetLength = io->ios2_DataLength + sizeof(struct Packet) + sizeof(struct GlomHeader) + 4;
+        struct PacketHeaderSW *hdr;
+        UWORD packetLength = io->ios2_DataLength + sizeof(struct Packet) + 4;
+        if (sdio->s_GlomEnabled) packetLength += sizeof(struct GlomHeader);
 
         if ((io->ios2_Req.io_Flags & SANA2IOF_RAW) == 0)
         {
@@ -1370,17 +1721,29 @@ int SendGlomDataPacket(struct SDIO *sdio, struct IOSana2Req **ioList, UBYTE coun
         hw->ph_Length = LE16(packetLength);
         hw->ph_ChkSum = ~hw->ph_Length;
 
-        /* Fill out glom header */
-        gh->gh_Length = LE16(packetLength - 4);
-        gh->gh_ReservedB = 0;
-        gh->gh_ReservedW = 0;
-        if (i == count - 1) gh->gh_LastItem = 1;
-        else gh->gh_LastItem = 0;
-        gh->gh_TailPad = LE16((-packetLength) & 3);
+        if (sdio->s_GlomEnabled)
+        {
+            struct GlomHeader *gh = (APTR)((UBYTE*)hw + sizeof(struct PacketHeaderHW));
+            hdr = (APTR)((UBYTE*)gh + sizeof(struct GlomHeader));
 
-        /* Following glom header there is PacketSW header */
+            /* Fill out glom header */
+            gh->gh_Length = LE16(packetLength - 4);
+            gh->gh_ReservedB = 0;
+            gh->gh_ReservedW = 0;
+            if (i == count - 1) gh->gh_LastItem = 1;
+            else gh->gh_LastItem = 0;
+            gh->gh_TailPad = LE16((-packetLength) & 3);
+
+            hdr->c_DataOffset = sizeof(struct Packet) + sizeof(struct GlomHeader);
+        }
+        else
+        {
+            hdr = (APTR)((UBYTE*)hw + sizeof(struct PacketHeaderHW));
+            hdr->c_DataOffset = sizeof(struct Packet);
+        }
+
+        /* Following optional glom header there is PacketSW header */
         hdr->c_ChannelFlag = SDPCM_DATA_CHANNEL;
-        hdr->c_DataOffset = sizeof(struct Packet) + sizeof(struct GlomHeader);
         hdr->c_FlowControl = 0;
         hdr->c_Seq = sdio->s_TXSeq++;
         hdr->c_NextLength = 0;
@@ -1434,7 +1797,7 @@ int SendGlomDataPacket(struct SDIO *sdio, struct IOSana2Req **ioList, UBYTE coun
         if (io->ios2_PacketType == 0x888e)
         {
             UBYTE *ptr = (UBYTE *)hdr + sizeof(struct PacketHeaderSW) + 4;
-            ULONG length = packetLength - sizeof(struct Packet) - sizeof(struct GlomHeader) - 4;
+            ULONG length = packetLength - sizeof(struct Packet) - (sdio->s_GlomEnabled ? sizeof(struct GlomHeader) : 0) - 4;
 
             bug("[DATA.OUT] Packet out:\n");
             for (ULONG i=0; i < length; i++)
@@ -1448,12 +1811,15 @@ int SendGlomDataPacket(struct SDIO *sdio, struct IOSana2Req **ioList, UBYTE coun
             if (packetLength % 16 != 0) bug("\n");
         }
 #endif
-        // Increase total length by packet length (aligned)
-        totalLength += (packetLength + 3) & ~3;
+        // Increase total length by packet length (aligned for glom)
+        totalLength += sdio->s_GlomEnabled ? ((packetLength + 3) & ~3) : packetLength;
     }
 
-    pktBase->ph_Length = LE16(totalLength);
-    pktBase->ph_ChkSum = ~pktBase->ph_Length;
+    if (sdio->s_GlomEnabled)
+    {
+        pktBase->ph_Length = LE16(totalLength);
+        pktBase->ph_ChkSum = ~pktBase->ph_Length;
+    }
 #if 0
     UBYTE *bdata = (UBYTE*)pktBase;
     for (ULONG i=0; i < totalLength; i++)
@@ -1978,6 +2344,77 @@ int PacketCmdInt(struct SDIO *sdio, ULONG cmd, ULONG cmdValue)
     return error_code;
 }
 
+int PacketCmdSet(struct SDIO *sdio, ULONG cmd, const void *buf, ULONG len)
+{
+    struct ExecBase *SysBase = sdio->s_SysBase;
+    struct WiFiBase *WiFiBase = sdio->s_WiFiBase;
+    UBYTE *pkt;
+    struct MsgPort *port = CreateMsgPort();
+    struct PacketMessage *mpkt;
+    ULONG padLen = (len + 3) & ~3;
+    ULONG totalLen = sizeof(struct Packet) + sizeof(struct PacketCmd) + sizeof(struct PacketMessage) + padLen;
+    ULONG error_code = 0;
+
+    if (sdio->s_GlomEnabled)
+        totalLen += 8;
+
+    mpkt = AllocPooledClear(WiFiBase->w_MemPool, totalLen);
+    pkt = (APTR)&mpkt->pm_PacketHeader[0];
+
+    mpkt->pm_Message.mn_ReplyPort = port;
+    mpkt->pm_Message.mn_Length = totalLen;
+
+    struct PacketHeaderHW *hw = (APTR)&pkt[0];
+    struct GlomHeader *gl = (APTR)&pkt[4];
+    struct PacketHeaderSW *sw = sdio->s_GlomEnabled ? (APTR)&pkt[12] : (APTR)&pkt[4];
+    struct PacketCmd *c = sdio->s_GlomEnabled ? (APTR)&pkt[20] : (APTR)&pkt[12];
+
+    mpkt->pm_PacketData = c;
+
+    UWORD totLen = sizeof(struct Packet) + sizeof(struct PacketCmd) + padLen;
+
+    if (sdio->s_GlomEnabled)
+    {
+        totLen += 8;
+        gl->gh_Length = LE16(totLen - sizeof(struct PacketHeaderHW));
+        gl->gh_ReservedB = 0;
+        gl->gh_LastItem = 1;
+        gl->gh_ReservedW = 0;
+        gl->gh_TailPad = LE16((-totLen) & 3);
+    }
+
+    hw->ph_Length = LE16(totLen);
+    hw->ph_ChkSum = ~hw->ph_Length;
+    sw->c_DataOffset = sizeof(struct Packet);
+    if (sdio->s_GlomEnabled) sw->c_DataOffset += sizeof(struct GlomHeader);
+    sw->c_FlowControl = 0;
+    sw->c_Seq = sdio->s_TXSeq++;
+
+    c->c_Command = LE32(cmd);
+    c->c_Length = LE32(len);
+    c->c_Flags = LE16(BCDC_DCMD_SET);
+    c->c_ID = LE16(++(sdio->s_CmdID));
+    c->c_Status = 0;
+
+    if (buf && len)
+        CopyMem((APTR)buf, (UBYTE *)c + sizeof(struct PacketCmd), len);
+
+    PutMsg(sdio->s_ReceiverPort, &mpkt->pm_Message);
+    WaitPort(port);
+    GetMsg(port);
+
+    if (c->c_Flags & LE16(BCDC_DCMD_ERROR))
+    {
+        error_code = LE32(c->c_Status);
+        D(bug("[WiFi] PacketCmdSet(%ld) ended with error %ld\n", cmd, error_code));
+    }
+
+    FreePooled(WiFiBase->w_MemPool, mpkt, totalLen);
+    DeleteMsgPort(port);
+
+    return error_code;
+}
+
 void PacketCmdIntAsync(struct SDIO *sdio, ULONG cmd, ULONG cmdValue)
 {
     struct ExecBase *SysBase = sdio->s_SysBase;
@@ -2211,7 +2648,7 @@ int PacketUploadCLM(struct SDIO *sdio)
     if (sdio->s_Chip->c_CLMBase && sdio->s_Chip->c_CLMSize)
     {
         LONG dataLen = sdio->s_Chip->c_CLMSize;
-        ULONG transferred = 0;
+        ULONG transferred __attribute__((unused)) = 0;
         UBYTE *data = sdio->s_Chip->c_CLMBase;
         UWORD flag = DL_BEGIN | (DLOAD_HANDLER_VER << DLOAD_FLAG_VER_SHIFT);
 

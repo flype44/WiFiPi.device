@@ -19,6 +19,7 @@
 #else
 #include <proto/exec.h>
 #include <proto/utility.h>
+#include <proto/devicetree.h>
 #include <proto/dos.h>
 #include <proto/timer.h>
 #endif
@@ -223,6 +224,26 @@ void StartUnit(struct WiFiUnit *unit)
 
     PacketGetVar(WiFiBase->w_SDIO, "cur_etheraddr", unit->wu_OrigEtherAddr, 6);
 
+    if (WiFiBase->w_IsPi5 && WiFiBase->w_DeviceTreeBase)
+    {
+        APTR DeviceTreeBase = WiFiBase->w_DeviceTreeBase;
+        APTR wkey = DT_OpenKey((CONST_STRPTR)"/axi/mmc@1100000/wifi@1");
+        if (wkey)
+        {
+            APTR prop = DT_FindProperty(wkey, (CONST_STRPTR)"local-mac-address");
+            if (prop)
+            {
+                const UBYTE *mac = (const UBYTE *)DT_GetPropValue(prop);
+                if (mac && (mac[0] | mac[1] | mac[2] | mac[3] | mac[4] | mac[5]) != 0)
+                {
+                    CopyMem((APTR)mac, unit->wu_OrigEtherAddr, 6);
+                    PacketSetVar(WiFiBase->w_SDIO, "cur_etheraddr", unit->wu_OrigEtherAddr, 6);
+                }
+            }
+            DT_CloseKey(wkey);
+        }
+    }
+
     D(bug("[WiFi.0] Ethernet addr: %02lx:%02lx:%02lx:%02lx:%02lx:%02lx\n",
         unit->wu_OrigEtherAddr[0], unit->wu_OrigEtherAddr[1], unit->wu_OrigEtherAddr[2],
         unit->wu_OrigEtherAddr[3], unit->wu_OrigEtherAddr[4], unit->wu_OrigEtherAddr[5]));
@@ -284,6 +305,16 @@ void StartUnitTask(struct WiFiUnit *unit)
 }
 
 static const UWORD WiFi_SupportedCommands[] = {
+    NETDEV_CMD_ATTACH,
+    NETDEV_CMD_DETACH,
+    NETDEV_CMD_START,
+    NETDEV_CMD_STOP,
+    NETDEV_CMD_SET_RXFILTER,
+    NETDEV_CMD_SET_COALESCE,
+    NETDEV_CMD_GET_STATS,
+    NETDEV_CMD_GET_LINK,
+    NETDEV_CMD_SET_MAC,
+
     CMD_FLUSH,
     CMD_READ,
     CMD_WRITE,
@@ -949,6 +980,79 @@ static int Do_S2_SETOPTIONS(struct IOSana2Req *io)
         PacketSetVarInt(WiFiBase->w_SDIO, "mfp", 0);
     }
 
+    /* Optional direct PSK for built-in firmware WPA/WPA2-PSK supplicant (used by WiFiCTL) */
+    ti = FindTagItem(S2INFO_PSK, io->ios2_Data);
+    if (ti != NULL && ti->ti_Data != 0 && ((CONST_STRPTR)ti->ti_Data)[0] != '\0')
+    {
+        CONST_STRPTR psk = (CONST_STRPTR)ti->ti_Data;
+        ULONG psk_len = _strlen(psk);
+        struct {
+            UWORD key_len;
+            UWORD flags;
+            UBYTE key[65];
+            UBYTE pad[3];
+        } pmk;
+
+        _bzero(&pmk, sizeof(pmk));
+
+        /* Detect 64-hex-char raw 32-byte PMK vs ASCII passphrase */
+        int is_hex_pmk = (psk_len == 64);
+        if (is_hex_pmk)
+        {
+            for (ULONG i = 0; i < 64; i++)
+            {
+                UBYTE c = (UBYTE)psk[i];
+                if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                {
+                    is_hex_pmk = 0;
+                    break;
+                }
+            }
+        }
+
+        if (is_hex_pmk)
+        {
+            for (ULONG i = 0; i < 32; i++)
+            {
+                UBYTE hi = (UBYTE)psk[i * 2];
+                UBYTE lo = (UBYTE)psk[i * 2 + 1];
+                hi = (hi >= 'a') ? (hi - 'a' + 10) : (hi >= 'A') ? (hi - 'A' + 10) : (hi - '0');
+                lo = (lo >= 'a') ? (lo - 'a' + 10) : (lo >= 'A') ? (lo - 'A' + 10) : (lo - '0');
+                pmk.key[i] = (UBYTE)((hi << 4) | lo);
+            }
+            pmk.key_len = LE16(32);
+            pmk.flags = 0;
+        }
+        else
+        {
+            if (psk_len > 63) psk_len = 63;
+            CopyMem((APTR)psk, pmk.key, psk_len);
+            pmk.key_len = LE16((UWORD)psk_len);
+            pmk.flags = LE16(1); /* BWFM_WSEC_PASSPHRASE */
+        }
+
+        PacketSetVarInt(WiFiBase->w_SDIO, "sup_wpa", 1);
+        PacketSetVarInt(WiFiBase->w_SDIO, "sup_wpa2_eapver", (ULONG)-1);
+        PacketSetVarInt(WiFiBase->w_SDIO, "sup_wpa_tmo", 2500);
+        PacketSetVarInt(WiFiBase->w_SDIO, "mfp", BRCMF_MFP_NONE);
+
+        if (!ie_found)
+        {
+            /* Standard CYW43455 WPA2-PSK (AES-CCMP) via WLC ioctls */
+            PacketCmdInt(WiFiBase->w_SDIO, 20, 1);            /* WLC_SET_INFRA = 1 */
+            PacketCmdInt(WiFiBase->w_SDIO, 22, 0);            /* WLC_SET_AUTH = OPEN (0) */
+            PacketCmdInt(WiFiBase->w_SDIO, 134, AES_ENABLED); /* WLC_SET_WSEC = AES_ENABLED (4) */
+            PacketCmdInt(WiFiBase->w_SDIO, 165, WPA2_AUTH_PSK); /* WLC_SET_WPA_AUTH = WPA2_AUTH_PSK (0x80) */
+        }
+
+        PacketCmdSet(WiFiBase->w_SDIO, BRCMF_C_SET_WSEC_PMK, &pmk, 68);
+        D(bug("[WiFi.0] Firmware sup_wpa=1 enabled (len=%ld, hex=%ld)\n", psk_len, (ULONG)is_hex_pmk));
+    }
+    else
+    {
+        PacketSetVarInt(WiFiBase->w_SDIO, "sup_wpa", 0);
+    }
+
     PacketSetVar(WiFiBase->w_SDIO, "join", &unit->wu_JoinParams, sizeof(struct ExtJoinParams));
 
     return 1;
@@ -1143,7 +1247,11 @@ static int Do_NSCMD_DEVICEQUERY(struct IOStdReq *io)
     D(bug("[WiFi.0] NSCMD_DEVICEQUERY\n"));
 
     /* Fill out structure */
+#ifdef WIFIPI_SANA2_ONLY
     dq->nsdqr_DeviceType = NSDEVTYPE_SANA2;
+#else
+    dq->nsdqr_DeviceType = NSDEVTYPE_UNKNOWN;
+#endif
     dq->nsdqr_DeviceSubType = 0;
     dq->nsdqr_SupportedCommands = (UWORD*)WiFi_SupportedCommands;
     io->io_Actual = sizeof(struct NSDeviceQueryResult) + sizeof(APTR);
@@ -1203,7 +1311,7 @@ static int Do_CMD_WRITE(struct IOSana2Req *io)
     struct ExecBase *SysBase = unit->wu_Base->w_SysBase;
     struct SDIO *sdio = unit->wu_Base->w_SDIO;
 
-    if (unit->wu_Flags & IFF_ONLINE)
+    if (unit->wu_Flags & (IFF_UP | IFF_ONLINE))
     {
         io->ios2_Req.io_Flags &= ~IOF_QUICK;
         PutMsg(sdio->s_SenderPort, (struct Message *)io);
@@ -1450,6 +1558,11 @@ static int Do_S2_ONLINE(struct IOSana2Req *io)
 
     D(bug("[WiFi.0] S2_ONLINE\n"));
 
+    if (unit->wu_NdStackOps == NULL)
+    {
+        unit->wu_Sana2Active = TRUE;
+    }
+
     // Bring all stats to 0
     _bzero(&unit->wu_Stats, sizeof(struct Sana2DeviceStats));
     
@@ -1479,6 +1592,13 @@ static int Do_S2_CONFIGINTERFACE(struct IOSana2Req *io)
 
     D(bug("[WiFi.0] S2_CONFIGINTERFACE\n"));
 
+    if (unit->wu_NdStackOps != NULL)
+    {
+        io->ios2_Req.io_Error = S2ERR_OUTOFSERVICE;
+        io->ios2_WireError = S2WERR_UNIT_ONLINE;
+        return 1;
+    }
+
     if (unit->wu_Flags & IFF_CONFIGURED)
     {
         io->ios2_Req.io_Error = S2ERR_BAD_STATE;
@@ -1486,6 +1606,7 @@ static int Do_S2_CONFIGINTERFACE(struct IOSana2Req *io)
     }
     else
     {
+        unit->wu_Sana2Active = TRUE;
         /* Try to set HW addr */
         PacketSetVar(sdio, "cur_etheraddr", io->ios2_SrcAddr, 6);
 
@@ -1510,7 +1631,7 @@ static int Do_S2_CONFIGINTERFACE(struct IOSana2Req *io)
         struct JoinPrefParams jpp[2];
         jpp[0].jp_Type = JOIN_PREF_RSSI_DELTA;
         jpp[0].jp_Len = 2;
-        jpp[0].jp_RSSIGain = 8;
+        jpp[0].jp_RSSIGain = 20;
         jpp[0].jp_Band = 1; // 1 - 5GHz, 2 - 2.4GHz, 3 - all, 0 - Auto select
 
         jpp[1].jp_Type = JOIN_PREF_RSSI;
@@ -1520,19 +1641,81 @@ static int Do_S2_CONFIGINTERFACE(struct IOSana2Req *io)
 
         PacketSetVar(sdio, "join_pref", jpp, sizeof(jpp));
 
-        if (sdio->s_Chip->c_ChipID == BRCM_CC_43430_CHIP_ID || sdio->s_Chip->c_ChipID == BRCM_CC_4345_CHIP_ID)
-        {
-            PacketCmdInt(sdio, 0x56, 0);
-        }
-        else
-        {
-            PacketCmdInt(sdio, 0x56, 2);
-        }
+        /* Anti-hang fix: disable WiFi power save, MPC, and SDIO save/restore sleep on all chips */
+        PacketCmdInt(sdio, 0x56, 0); /* BRCMF_C_SET_PM = PM_OFF */
+        PacketSetVarInt(sdio, "mpc", 0);
+        PacketSetVarInt(sdio, "bus:sr_enable", 0);
 
-        PacketSetVarInt(sdio, "bus:txglom", 1);
-        PacketSetVarInt(sdio, "bus:txglomalign", 4);
-        if (PacketSetVarInt(sdio, "bus:rxglom", 1) == 0)
-        sdio->s_GlomEnabled = TRUE;
+        /* Set regulatory domain from S:wpa_supplicant.conf (country=XX, fallback DE)
+         * so 5 GHz DFS & 80 MHz VHT channels match the user's region. */
+        char cc0 = 'D', cc1 = 'E';
+        {
+            struct Library *DOSBase = (struct Library *)WiFiBase->w_DosBase;
+            if (DOSBase)
+            {
+                BPTR fh = Open((CONST_STRPTR)"S:wpa_supplicant.conf", MODE_OLDFILE);
+                if (fh)
+                {
+                    char buf[512];
+                    LONG n = Read(fh, buf, sizeof(buf) - 1);
+                    Close(fh);
+                    if (n > 0)
+                    {
+                        buf[n] = '\0';
+                        char *p = buf;
+                        while (*p)
+                        {
+                            /* Skip leading spaces/tabs */
+                            while (*p == ' ' || *p == '\t') p++;
+                            if (p[0] != '#' &&
+                                (p[0] == 'c' || p[0] == 'C') &&
+                                (p[1] == 'o' || p[1] == 'O') &&
+                                (p[2] == 'u' || p[2] == 'U') &&
+                                (p[3] == 'n' || p[3] == 'N') &&
+                                (p[4] == 't' || p[4] == 'T') &&
+                                (p[5] == 'r' || p[5] == 'R') &&
+                                (p[6] == 'y' || p[6] == 'Y'))
+                            {
+                                char *q = p + 7;
+                                while (*q == ' ' || *q == '\t') q++;
+                                if (*q == '=')
+                                {
+                                    q++;
+                                    while (*q == ' ' || *q == '\t' || *q == '"') q++;
+                                    char a = q[0], b = q[1];
+                                    if (a >= 'a' && a <= 'z') a -= 32;
+                                    if (b >= 'a' && b <= 'z') b -= 32;
+                                    if (a >= 'A' && a <= 'Z' && b >= 'A' && b <= 'Z')
+                                    {
+                                        cc0 = a;
+                                        cc1 = b;
+                                        break;
+                                    }
+                                }
+                            }
+                            while (*p && *p != '\n' && *p != '\r') p++;
+                            while (*p == '\n' || *p == '\r') p++;
+                        }
+                    }
+                }
+            }
+        }
+        struct {
+            char  country_abbrev[4];
+            LONG  rev;
+            char  ccode[4];
+        } cspec;
+        cspec.country_abbrev[0] = cc0; cspec.country_abbrev[1] = cc1;
+        cspec.country_abbrev[2] = 0;   cspec.country_abbrev[3] = 0;
+        cspec.rev = (LONG)LE32(0xFFFFFFFFUL);
+        cspec.ccode[0] = cc0; cspec.ccode[1] = cc1;
+        cspec.ccode[2] = 0;   cspec.ccode[3] = 0;
+        D(bug("[WiFi] Regulatory country: %c%c\n", (ULONG)cc0, (ULONG)cc1));
+        PacketSetVar(sdio, "country", &cspec, sizeof(cspec));
+
+        PacketSetVarInt(sdio, "bus:txglom", 0);
+        PacketSetVarInt(sdio, "bus:rxglom", 0);
+        sdio->s_GlomEnabled = FALSE;
         PacketSetVarInt(sdio, "bcn_timeout", 10);
         PacketSetVarInt(sdio, "assoc_retry_max", 3);
 
@@ -1882,6 +2065,301 @@ static int Do_S2_GETTYPESTATS(struct IOSana2Req *io)
     return 1;
 }
 
+static BOOL wifi_nd_is_owner(const struct WiFiUnit *unit, const struct IOStdReq *io)
+{
+    return unit->wu_NdOwnerPort == NULL || unit->wu_NdOwnerPort == io->io_Message.mn_ReplyPort;
+}
+
+static int Do_NETDEV_Command(struct IOStdReq *io)
+{
+    struct WiFiUnit *unit = (struct WiFiUnit *)io->io_Unit;
+    struct WiFiBase *WiFiBase = unit->wu_Base;
+    struct ExecBase *SysBase = WiFiBase->w_SysBase;
+    struct SDIO *sdio = WiFiBase->w_SDIO;
+
+    io->io_Error = 0;
+
+    switch (io->io_Command)
+    {
+        case NETDEV_CMD_ATTACH:
+        {
+            struct NetDevAttach *att = (struct NetDevAttach *)io->io_Data;
+            if (!att || io->io_Length < sizeof(struct NetDevAttach) || !att->nda_StackOps)
+            {
+                io->io_Error = NDERR_BADPARAMS;
+                break;
+            }
+            if (unit->wu_NdStackOps != NULL || unit->wu_Sana2Active)
+            {
+                io->io_Error = NDERR_BUSY;
+                break;
+            }
+            if (att->nda_AbiVersion == 0)
+            {
+                io->io_Error = NDERR_BADVERSION;
+                break;
+            }
+
+            UWORD ver = att->nda_AbiVersion;
+            if (ver > NETDEV_ABI_VERSION) ver = NETDEV_ABI_VERSION;
+
+            ULONG pool_bufs = (att->nda_RxHoldReq != 0)
+                ? ((ULONG)att->nda_RxHoldReq + 128UL)
+                : WIFI_ND_RX_POOL_DEFAULT;
+            if (pool_bufs < WIFI_ND_RX_POOL_MIN) pool_bufs = WIFI_ND_RX_POOL_MIN;
+            if (pool_bufs > WIFI_ND_RX_POOL_MAX) pool_bufs = WIFI_ND_RX_POOL_MAX;
+
+            ULONG rx_batch = (att->nda_RxBatch != 0 && att->nda_RxBatch <= 64U)
+                ? (ULONG)att->nda_RxBatch : 32UL;
+
+            ULONG recycle_n = 1UL;
+            while (recycle_n < pool_bufs) recycle_n <<= 1;
+
+            unit->wu_NdRxPoolTotal = pool_bufs;
+            unit->wu_NdRxBatch = rx_batch;
+            unit->wu_NdRecycleMask = recycle_n - 1UL;
+            unit->wu_NdRxSlabAlloc = pool_bufs * WIFI_ND_RX_BUF_SIZE + 64UL;
+            unit->wu_NdRxSlabRaw = AllocMem(unit->wu_NdRxSlabAlloc, MEMF_FAST | MEMF_PUBLIC | MEMF_CLEAR);
+            unit->wu_NdRxFree = AllocMem(pool_bufs * sizeof(APTR), MEMF_PUBLIC | MEMF_CLEAR);
+            unit->wu_NdRecycle = AllocMem(recycle_n * sizeof(APTR), MEMF_PUBLIC | MEMF_CLEAR);
+            unit->wu_NdRxBatchDescs = AllocMem(rx_batch * sizeof(struct NetDevRxDesc), MEMF_PUBLIC | MEMF_CLEAR);
+            unit->wu_NdTxRing = AllocMem(WIFI_ND_TX_RING_N * sizeof(struct WiFiNdTxEntry), MEMF_PUBLIC | MEMF_CLEAR);
+
+            if (!unit->wu_NdRxSlabRaw || !unit->wu_NdRxFree || !unit->wu_NdRecycle ||
+                !unit->wu_NdRxBatchDescs || !unit->wu_NdTxRing)
+            {
+                wifi_nd_teardown(unit);
+                io->io_Error = NDERR_NOMEM;
+                break;
+            }
+
+            unit->wu_NdRxSlab = (UBYTE *)(((ULONG)unit->wu_NdRxSlabRaw + 63UL) & ~63UL);
+            unit->wu_NdRxFreeCnt = 0;
+            for (ULONG i = 0; i < pool_bufs; i++)
+                unit->wu_NdRxFree[unit->wu_NdRxFreeCnt++] = unit->wu_NdRxSlab + i * WIFI_ND_RX_BUF_SIZE;
+
+            unit->wu_NdRxHeld = 0;
+            unit->wu_NdRxBatchCnt = 0;
+            unit->wu_NdRecycleProd = unit->wu_NdRecycleCons = 0;
+            unit->wu_NdTxProd = unit->wu_NdTxCons = 0;
+            unit->wu_NdFilterFlags = 0;
+            unit->wu_NdMcastCount = 0;
+            unit->wu_NdLink.ndls_Flags = 0;
+            unit->wu_NdLink.ndls_SpeedMbps = 0;
+            unit->wu_NdRxPackets = unit->wu_NdRxBytes = unit->wu_NdRxErrors = unit->wu_NdRxDropped = 0;
+            unit->wu_NdTxPackets = unit->wu_NdTxBytes = unit->wu_NdTxErrors = unit->wu_NdTxDropped = 0;
+
+            unit->wu_NdStackCtx = att->nda_StackCtx;
+            unit->wu_NdStackOps = att->nda_StackOps;
+            unit->wu_NdOwnerPort = io->io_Message.mn_ReplyPort;
+
+            att->nda_AbiVersion = ver;
+            att->nda_DrvCtx = unit;
+            att->nda_DrvOps = &wifi_netdev_ops;
+
+            struct NetDevCaps *caps = &att->nda_Caps;
+            caps->ndc_AbiVersion = NETDEV_ABI_VERSION;
+            caps->ndc_Mtu = 1500;
+            _memcpy(caps->ndc_Mac, unit->wu_EtherAddr, 6);
+            caps->ndc_TxMaxSegs = WIFI_ND_TX_MAX_SEGS;
+            caps->ndc_Features = NDCF_LINK_EVENTS | NDCF_MCAST_FILTER;
+            caps->ndc_TxRingSlots = WIFI_ND_TX_RING_N;
+            caps->ndc_RxRingSlots = 64;
+            caps->ndc_TxAlign = 0;
+            caps->ndc_TxInFlightMax = WIFI_ND_TX_RING_N;
+            caps->ndc_RxPoolBufs = pool_bufs;
+            caps->ndc_Reserved[0] = caps->ndc_Reserved[1] = caps->ndc_Reserved[2] = 0;
+
+            io->io_Actual = sizeof(struct NetDevAttach);
+            break;
+        }
+
+        case NETDEV_CMD_DETACH:
+            if (!unit->wu_NdStackOps)
+            {
+                io->io_Error = NDERR_NOTATTACHED;
+            }
+            else if (!wifi_nd_is_owner(unit, io))
+            {
+                io->io_Error = NDERR_BUSY;
+            }
+            else if (unit->wu_NdStarted)
+            {
+                io->io_Error = NDERR_BADPARAMS;
+            }
+            else
+            {
+                wifi_nd_drain_recycle(unit);
+                if (unit->wu_NdRxHeld != 0)
+                {
+                    io->io_Error = NDERR_BUSY;
+                }
+                else
+                {
+                    wifi_nd_teardown(unit);
+                    unit->wu_NdStackOps = NULL;
+                    unit->wu_NdStackCtx = NULL;
+                    unit->wu_NdOwnerPort = NULL;
+                }
+            }
+            break;
+
+        case NETDEV_CMD_START:
+            if (!unit->wu_NdStackOps)
+            {
+                io->io_Error = NDERR_NOTATTACHED;
+            }
+            else if (!unit->wu_NdStarted)
+            {
+                unit->wu_Flags |= IFF_ONLINE;
+                unit->wu_NdStarted = TRUE;
+                unit->wu_NdLinkPending = TRUE;
+                if (sdio && sdio->s_ReceiverTask && sdio->s_SenderPort)
+                    Signal(sdio->s_ReceiverTask, 1UL << sdio->s_SenderPort->mp_SigBit);
+            }
+            break;
+
+        case NETDEV_CMD_STOP:
+            if (!unit->wu_NdStackOps)
+            {
+                io->io_Error = NDERR_NOTATTACHED;
+            }
+            else if (!wifi_nd_is_owner(unit, io))
+            {
+                io->io_Error = NDERR_BUSY;
+            }
+            else if (unit->wu_NdStarted)
+            {
+                unit->wu_NdStarted = FALSE;
+                for (ULONG w = 0; w < 100000UL && unit->wu_NdTxInSubmit != 0; w++)
+                    asm volatile("nop");
+                /* Ask PacketReceiver to complete any remaining TX cookies */
+                unit->wu_NdFlushTx = TRUE;
+                if (sdio && sdio->s_ReceiverTask && sdio->s_SenderPort)
+                    Signal(sdio->s_ReceiverTask, 1UL << sdio->s_SenderPort->mp_SigBit);
+                for (ULONG w = 0; w < 200000UL && unit->wu_NdFlushTx; w++)
+                    asm volatile("nop");
+                unit->wu_NdLink.ndls_Flags = 0;
+                unit->wu_NdLink.ndls_SpeedMbps = 0;
+            }
+            break;
+
+        case NETDEV_CMD_SET_RXFILTER:
+        {
+            const struct NetDevRxFilter *f = (const struct NetDevRxFilter *)io->io_Data;
+            if (!f || io->io_Length < sizeof(struct NetDevRxFilter) ||
+                (f->ndrx_NumMcast != 0 && !f->ndrx_McastList))
+            {
+                io->io_Error = NDERR_BADPARAMS;
+            }
+            else if (!unit->wu_NdStackOps)
+            {
+                io->io_Error = NDERR_NOTATTACHED;
+            }
+            else
+            {
+                unit->wu_NdFilterFlags = f->ndrx_Flags;
+                ULONG cnt = f->ndrx_NumMcast;
+                if (cnt > 64UL) cnt = 64UL;
+                unit->wu_NdMcastCount = (UWORD)cnt;
+                for (ULONG i = 0; i < cnt; i++)
+                    _memcpy(unit->wu_NdMcastList[i], f->ndrx_McastList[i], 6);
+
+                if (sdio)
+                {
+                    ULONG allmulti = ((f->ndrx_Flags & (NDFF_PROMISC | NDFF_ALLMULTI)) != 0 || f->ndrx_NumMcast > 64U) ? 1UL : 0UL;
+                    PacketSetVarInt(sdio, "allmulti", allmulti);
+                    if (!allmulti)
+                    {
+                        UBYTE *list = AllocVecPooled(WiFiBase->w_MemPool, cnt * 6 + 4);
+                        if (list)
+                        {
+                            *(ULONG *)list = LE32(cnt);
+                            for (ULONG i = 0; i < cnt; i++)
+                                _memcpy(list + 4 + i * 6, unit->wu_NdMcastList[i], 6);
+                            PacketSetVar(sdio, "mcast_list", list, cnt * 6 + 4);
+                            FreeVecPooled(WiFiBase->w_MemPool, list);
+                        }
+                    }
+                }
+            }
+            break;
+        }
+
+        case NETDEV_CMD_SET_COALESCE:
+        {
+            const struct NetDevCoalesce *c = (const struct NetDevCoalesce *)io->io_Data;
+            if (!c || io->io_Length < sizeof(struct NetDevCoalesce))
+                io->io_Error = NDERR_BADPARAMS;
+            else if (!unit->wu_NdStackOps)
+                io->io_Error = NDERR_NOTATTACHED;
+            break;
+        }
+
+        case NETDEV_CMD_GET_STATS:
+        {
+            struct NetDevStats *st = (struct NetDevStats *)io->io_Data;
+            if (!st || io->io_Length < sizeof(struct NetDevStats))
+            {
+                io->io_Error = NDERR_BADPARAMS;
+            }
+            else
+            {
+                Disable();
+                netdev_u64_set(&st->nds_RxPackets, unit->wu_NdRxPackets);
+                netdev_u64_set(&st->nds_RxBytes,   unit->wu_NdRxBytes);
+                netdev_u64_set(&st->nds_RxErrors,  unit->wu_NdRxErrors);
+                netdev_u64_set(&st->nds_RxDropped, unit->wu_NdRxDropped);
+                netdev_u64_set(&st->nds_TxPackets, unit->wu_NdTxPackets);
+                netdev_u64_set(&st->nds_TxBytes,   unit->wu_NdTxBytes);
+                netdev_u64_set(&st->nds_TxErrors,  unit->wu_NdTxErrors);
+                netdev_u64_set(&st->nds_TxDropped, unit->wu_NdTxDropped);
+                Enable();
+                st->nds_RxOverruns = 0;
+                st->nds_RxFifoOvfl = 0;
+                for (int i = 0; i < 8; i++) st->nds_Reserved[i] = 0;
+                io->io_Actual = sizeof(struct NetDevStats);
+            }
+            break;
+        }
+
+        case NETDEV_CMD_GET_LINK:
+        {
+            struct NetDevLinkState *lnk = (struct NetDevLinkState *)io->io_Data;
+            if (!lnk || io->io_Length < sizeof(struct NetDevLinkState))
+            {
+                io->io_Error = NDERR_BADPARAMS;
+            }
+            else
+            {
+                *lnk = unit->wu_NdLink;
+                io->io_Actual = sizeof(struct NetDevLinkState);
+            }
+            break;
+        }
+
+        case NETDEV_CMD_SET_MAC:
+            if (!io->io_Data || io->io_Length < 6)
+                io->io_Error = NDERR_BADPARAMS;
+            else if (!wifi_nd_is_owner(unit, io))
+                io->io_Error = NDERR_BUSY;
+            else if (unit->wu_NdStarted)
+                io->io_Error = NDERR_BADPARAMS;
+            else
+            {
+                _memcpy(unit->wu_EtherAddr, io->io_Data, 6);
+                if (sdio) PacketSetVar(sdio, "cur_etheraddr", unit->wu_EtherAddr, 6);
+            }
+            break;
+
+        default:
+            io->io_Error = IOERR_NOCMD;
+            break;
+    }
+
+    return 1;
+}
+
 void HandleRequest(struct IOSana2Req *io)
 {
     struct WiFiUnit *unit = (struct WiFiUnit *)io->ios2_Req.io_Unit;
@@ -1890,11 +2368,15 @@ void HandleRequest(struct IOSana2Req *io)
 
     ULONG complete = 0;
 
+    if (NETDEV_IS_CMD(io->ios2_Req.io_Command))
+    {
+        complete = Do_NETDEV_Command((struct IOStdReq *)io);
+    }
     /*
-        Only NSCMD_DEVICEQUERY can use standard sized request. All other must be of 
-        size IOSana2Req
+        Only NSCMD_DEVICEQUERY and NETDEV_CMD_* can use standard sized request.
+        All other must be of size IOSana2Req.
     */
-    if (io->ios2_Req.io_Message.mn_Length < sizeof(struct IOSana2Req) &&
+    else if (io->ios2_Req.io_Message.mn_Length < sizeof(struct IOSana2Req) &&
         io->ios2_Req.io_Command != NSCMD_DEVICEQUERY)
     {
         io->ios2_Req.io_Error = IOERR_BADLENGTH;
