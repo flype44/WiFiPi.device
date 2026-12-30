@@ -78,8 +78,12 @@ const struct ModelDesc FirmwareMatrix[] =
     { (CONST_STRPTR)"raspberrypi,3-model-b-plus", model3bplusDesc },
     { (CONST_STRPTR)"raspberrypi,4-model-b", model4bDesc },
     { (CONST_STRPTR)"raspberrypi,4-compute-module", modelCM4Desc },
+    /* The Pi 400 has the 43456 of the CM4, with the same three files */
+    { (CONST_STRPTR)"raspberrypi,400", modelCM4Desc },
     { (CONST_STRPTR)"raspberrypi,5-model-b", model4bDesc },
     { (CONST_STRPTR)"raspberrypi,5-compute-module", modelCM4Desc },
+    /* The Pi 500 has the 43455 of the Pi 5, with the same three files */
+    { (CONST_STRPTR)"raspberrypi,500", model4bDesc },
     { NULL, NULL }
 };
 

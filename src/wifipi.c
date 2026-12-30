@@ -1175,7 +1175,13 @@ int chip_init(struct SDIO *sdio)
     sdio->s_ALPOnly = TRUE;
 
     // Load firmware files from disk
-    LoadFirmware(chip);
+    if (!LoadFirmware(chip))
+    {
+        /* Unknown board or chip revision, or a file missing in DEVS:Firmware: without firmware the chip never
+           answers, and whoever opens the device would wait for it for ever. No unit then: OpenDevice() fails. */
+        bug("[WiFi] No firmware for this board and chip (ID %04lx rev %ld): giving up\n", chip->c_ChipID, chip->c_ChipREV);
+        return 0;
+    }
 
     D(bug("[WiFi] Firmware at %08lx\n", (ULONG)chip->c_FirmwareBase));
     D(bug("[WiFi] NVRAM at %08lx\n", (ULONG)chip->c_ConfigBase));
